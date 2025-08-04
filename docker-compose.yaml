@@ -1,0 +1,168 @@
+networks:
+  monitoring:
+    driver: bridge
+
+volumes:
+  pgdata:
+  mongodata:
+  mysqldata:
+  grafana-storage:
+  prometheus-data:
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: secret
+      POSTGRES_DB: appdb
+    ports:
+      - "55432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - monitoring
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "admin"]
+      interval: 10s
+      retries: 5
+      timeout: 5s
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:latest
+    environment:
+      DATA_SOURCE_NAME: "postgresql://admin:secret@postgres:5432/appdb?sslmode=disable"
+    ports:
+      - "9187:9187"
+    depends_on:
+      - postgres
+    networks:
+      - monitoring
+    restart: unless-stopped
+
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    environment:
+      DB_USER: admin
+      DB_PASSWORD: secret
+      DB_HOST: postgres
+      DB_PORT: 5432
+      POOL_MODE: session
+      MAX_CLIENT_CONN: 100
+    ports:
+      - "6432:6432"
+    depends_on:
+      - postgres
+    networks:
+      - monitoring
+    restart: unless-stopped
+
+  mongodb:
+    image: mongo:7
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: admin
+      MONGO_INITDB_ROOT_PASSWORD: secret
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodata:/data/db
+      - ./configs/init-mongo.js:/docker-entrypoint-initdb.d/init-mongo.js
+    networks:
+      - monitoring
+    restart: unless-stopped
+
+  mongo-exporter:
+    image: bitnami/mongodb-exporter:latest
+    environment:
+      MONGODB_URI: "mongodb://admin:secret@mongodb:27017"
+    ports:
+      - "9216:9216"
+    depends_on:
+      - mongodb
+    networks:
+      - monitoring
+    restart: unless-stopped
+
+  mysql:
+    image: mariadb:11
+    environment:
+      MYSQL_ROOT_PASSWORD: secret
+      MYSQL_DATABASE: legacydb
+      MYSQL_USER: user
+      MYSQL_PASSWORD: secret
+    command: --bind-address=0.0.0.0
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysqldata:/var/lib/mysql
+      - ./configs/mysql-init.sql:/docker-entrypoint-initdb.d/mysql-init.sql
+    networks:
+      - monitoring
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "mariadb-admin", "ping", "-h", "localhost", "-uuser", "-psecret"]
+      interval: 10s
+      retries: 10
+      timeout: 5s
+      start_period: 30s
+
+  mysql-exporter:
+    image: prom/mysqld-exporter:v0.15.1
+    environment:
+      DATA_SOURCE_NAME: "exporter:exporter_password@tcp(mysql:3306)/"
+    volumes:
+      - ./configs/my.cnf:/root/.my.cnf:ro
+    ports:
+      - "9104:9104"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks:
+      - monitoring
+    restart: unless-stopped
+
+  sqlite_app:
+    image: nouchka/sqlite3
+    volumes:
+      - ./sqlite:/root/sqlite
+    working_dir: /root/sqlite
+    entrypoint: ["sleep", "infinity"]
+    networks:
+      - monitoring
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.52.0
+    volumes:
+      - ./configs/prometheus.yaml:/etc/prometheus/prometheus.yml
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.enable-lifecycle'
+    ports:
+      - "9090:9090"
+    depends_on:
+      - postgres-exporter
+      - mongo-exporter
+      - mysql-exporter
+    networks:
+      - monitoring
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:10.2.2
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=scott
+    volumes:
+      - grafana-storage:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    networks:
+      - monitoring
+    restart: unless-stopped
